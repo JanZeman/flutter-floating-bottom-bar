@@ -44,6 +44,9 @@ class BottomBar extends StatefulWidget {
   /// The height of the scroll to top button.
   final double iconHeight;
 
+  /// The offset to be applied for the icon.
+  final Offset iconOffset;
+
   ///
   /// The color of the `BottomBar`.
   final Color barColor;
@@ -120,6 +123,9 @@ class BottomBar extends StatefulWidget {
   /// If you don't want the bar to be hidden ever, set this to `false`.
   final bool hideOnScroll;
 
+  /// If you don't want the bar to be visible while keyboard opened, set this to `false`.
+  final bool hideOnVirtualKeyboard;
+
   ///
   /// The fit property of the `Stack` in which the `BottomBar` is placed.
   final StackFit fit;
@@ -128,12 +134,18 @@ class BottomBar extends StatefulWidget {
   /// The clipBehaviour property of the `Stack` in which the `BottomBar` is placed.
   final Clip clip;
 
+  ///
+  /// If `true`, the bar is only shown at the scroll edge (i.e. top for the 'normal' widgets,
+  /// and bottom for the 'reversed' ones). This mode enhances focus on the icon during scrolling.
+  final bool showBarAtScrollEdgeOnly;
+
   const BottomBar({
     required this.body,
     required this.child,
     this.icon,
     this.iconWidth = 30,
     this.iconHeight = 30,
+    this.iconOffset = const Offset(0, 0),
     this.barColor = Colors.black,
     this.barDecoration,
     this.iconDecoration,
@@ -153,39 +165,40 @@ class BottomBar extends StatefulWidget {
     this.reverse = false,
     this.scrollOpposite = false,
     this.hideOnScroll = true,
+    this.hideOnVirtualKeyboard = false,
+    this.showBarAtScrollEdgeOnly = false,
     this.fit = StackFit.loose,
     this.clip = Clip.hardEdge,
-    Key? key,
-  }) : super(key: key);
+    super.key,
+  });
 
+  // ignore: library_private_types_in_public_api
   @override
   _BottomBarState createState() => _BottomBarState();
 }
 
-class _BottomBarState extends State<BottomBar> with SingleTickerProviderStateMixin {
-  ScrollController scrollBottomBarController = ScrollController();
+class _BottomBarState extends State<BottomBar>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  final ScrollController _scrollBottomBarController = ScrollController();
   late AnimationController _controller;
   late Animation<Offset> _offsetAnimation;
-  late bool isScrollingDown;
-  late bool isOnTop;
+  late bool _isScrollingDown;
+  late bool _isOnTop;
+  late bool _isVirtualKeyboardVisible;
 
   @override
   void initState() {
-    isScrollingDown = widget.reverse;
-    isOnTop = !widget.reverse;
+    _isScrollingDown = widget.reverse;
+    _isOnTop = !widget.reverse;
+    _isVirtualKeyboardVisible = false;
+    WidgetsBinding.instance.addObserver(this);
     myScroll();
     super.initState();
-    _controller = AnimationController(
-      duration: widget.duration,
-      vsync: this,
-    );
+    _controller = AnimationController(duration: widget.duration, vsync: this);
     _offsetAnimation = Tween<Offset>(
       begin: Offset(0, widget.start),
       end: Offset(0, widget.end),
-    ).animate(CurvedAnimation(
-      parent: _controller,
-      curve: widget.curve,
-    ))
+    ).animate(CurvedAnimation(parent: _controller, curve: widget.curve))
       ..addListener(() {
         if (mounted) {
           setState(() {});
@@ -195,12 +208,17 @@ class _BottomBarState extends State<BottomBar> with SingleTickerProviderStateMix
   }
 
   void showBottomBar() {
+    if (widget.hideOnVirtualKeyboard && _isVirtualKeyboardVisible) {
+      return;
+    }
+
     if (mounted) {
       setState(() {
         _controller.forward();
       });
     }
-    if (widget.onBottomBarShown != null) widget.onBottomBarShown!();
+
+    widget.onBottomBarShown?.call();
   }
 
   void hideBottomBar() {
@@ -209,64 +227,133 @@ class _BottomBarState extends State<BottomBar> with SingleTickerProviderStateMix
         _controller.reverse();
       });
     }
-    if (widget.onBottomBarHidden != null) widget.onBottomBarHidden!();
+
+    widget.onBottomBarHidden?.call();
   }
 
   Future<void> myScroll() async {
-    scrollBottomBarController.addListener(() {
+    _scrollBottomBarController.addListener(() {
+      var isAtScrollEdge = _isAtScrollEdge();
+      var isContentMovingUp =
+          _scrollBottomBarController.position.userScrollDirection == ScrollDirection.reverse;
+      var isContentMovingDown =
+          _scrollBottomBarController.position.userScrollDirection == ScrollDirection.forward;
+
       if (!widget.reverse) {
-        if (scrollBottomBarController.position.userScrollDirection == ScrollDirection.reverse) {
-          if (!isScrollingDown) {
-            isScrollingDown = true;
-            isOnTop = false;
-            hideBottomBar();
-          }
-        }
-        if (scrollBottomBarController.position.userScrollDirection == ScrollDirection.forward) {
-          if (isScrollingDown) {
-            isScrollingDown = false;
-            isOnTop = true;
-            showBottomBar();
-          }
-        }
+        _handleScrollingForNormalWidget(isAtScrollEdge, isContentMovingUp, isContentMovingDown);
       } else {
-        if (scrollBottomBarController.position.userScrollDirection == ScrollDirection.forward) {
-          if (!isScrollingDown) {
-            isScrollingDown = true;
-            isOnTop = false;
-            hideBottomBar();
-          }
-        }
-        if (scrollBottomBarController.position.userScrollDirection == ScrollDirection.reverse) {
-          if (isScrollingDown) {
-            isScrollingDown = false;
-            isOnTop = true;
-            showBottomBar();
-          }
-        }
+        _handleScrollingForReversedWidget(isAtScrollEdge, isContentMovingUp, isContentMovingDown);
       }
     });
   }
 
+  // Helper method to determine if the scroll position is at the edge based on `reverse` property.
+  bool _isAtScrollEdge() {
+    if (!_scrollBottomBarController.hasClients) {
+      return false;
+    }
+
+    final position = _scrollBottomBarController.position;
+    if (!position.hasContentDimensions) {
+      return false;
+    }
+
+    if (!widget.reverse) {
+      return position.pixels <= position.minScrollExtent;
+    } else {
+      return position.pixels >= position.maxScrollExtent;
+    }
+  }
+
+  void _handleScrollingForNormalWidget(
+    bool isAtScrollEdge,
+    bool isContentMovingUp,
+    bool isContentMovingDown,
+  ) {
+    // When content is moving up, hide the bar
+    if (isContentMovingUp && !_isScrollingDown) {
+      _isScrollingDown = true;
+      _isOnTop = false;
+      hideBottomBar();
+    }
+
+    // When content is moving down, show the bar unless prevented by the showBarOnTopOnly property
+    var shouldShowBar = !widget.showBarAtScrollEdgeOnly || isAtScrollEdge;
+    if (isContentMovingDown && _isScrollingDown && shouldShowBar) {
+      _isScrollingDown = false;
+      _isOnTop = true;
+      showBottomBar();
+    }
+  }
+
+  void _handleScrollingForReversedWidget(
+    bool isAtScrollEdge,
+    bool isContentMovingUp,
+    bool isContentMovingDown,
+  ) {
+    // When content is moving down, hide the bar
+    if (isContentMovingDown && !_isScrollingDown) {
+      _isScrollingDown = true;
+      _isOnTop = false;
+      hideBottomBar();
+    }
+
+    // When content is moving up, show the bar unless prevented by the showBarOnTopOnly property
+    var shouldShowBar = !widget.showBarAtScrollEdgeOnly || isAtScrollEdge;
+    if (isContentMovingUp && _isScrollingDown && shouldShowBar) {
+      _isScrollingDown = false;
+      _isOnTop = true;
+      showBottomBar();
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (!widget.hideOnVirtualKeyboard) return;
+
+    final viewInsets = WidgetsBinding.instance.platformDispatcher.views.first.viewInsets;
+    final keyboardHeight = viewInsets.bottom;
+    final bool isKeyboardActive = keyboardHeight > 0;
+
+    if (isKeyboardActive == _isVirtualKeyboardVisible) return;
+
+    setState(() {
+      _isVirtualKeyboardVisible = isKeyboardActive;
+    });
+
+    if (isKeyboardActive) {
+      hideBottomBar();
+    } else {
+      // Show the bottom bar again only if the scroll position meets the criteria
+      // defined by `showBarAtScrollEdgeOnly` property.
+      if (!widget.showBarAtScrollEdgeOnly || _isAtScrollEdge()) {
+        showBottomBar();
+      }
+    }
+  }
+
   @override
   void dispose() {
-    scrollBottomBarController.removeListener(() {});
+    WidgetsBinding.instance.removeObserver(this);
+    _scrollBottomBarController.removeListener(() {});
     _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    var iconHiddenOnVirtualKeyboard = widget.hideOnVirtualKeyboard && _isVirtualKeyboardVisible;
+
     return Stack(
       fit: widget.fit,
       alignment: widget.alignment,
       clipBehavior: widget.clip,
       children: [
         BottomBarScrollControllerProvider(
-          scrollController: scrollBottomBarController,
-          child: widget.body(context, scrollBottomBarController),
+          scrollController: _scrollBottomBarController,
+          child: widget.body(context, _scrollBottomBarController),
         ),
-        if (widget.showIcon)
+        if (widget.showIcon && !iconHiddenOnVirtualKeyboard)
           Align(
             alignment: widget.barAlignment,
             child: Padding(
@@ -274,60 +361,64 @@ class _BottomBarState extends State<BottomBar> with SingleTickerProviderStateMix
               child: AnimatedOpacity(
                 duration: widget.duration,
                 curve: widget.curve,
-                opacity: isOnTop == true ? 0 : 1,
-                child: AnimatedContainer(
-                  duration: widget.duration,
-                  curve: widget.curve,
-                  width: isOnTop == true ? 0 : widget.iconWidth,
-                  height: isOnTop == true ? 0 : widget.iconHeight,
-                  decoration: widget.iconDecoration ??
-                      BoxDecoration(
-                        color: widget.barColor,
-                        shape: BoxShape.circle,
-                      ),
-                  padding: EdgeInsets.zero,
-                  margin: EdgeInsets.zero,
-                  child: ClipOval(
-                    child: Material(
-                      color: Colors.transparent,
-                      child: InkWell(
-                        onTap: () {
-                          scrollBottomBarController
-                              .animateTo(
-                            (!widget.scrollOpposite)
-                                ? scrollBottomBarController.position.minScrollExtent
-                                : scrollBottomBarController.position.maxScrollExtent,
-                            duration: widget.duration,
-                            curve: widget.curve,
-                          )
-                              .then((value) {
-                            if (mounted) {
-                              setState(() {
-                                isOnTop = true;
-                                isScrollingDown = false;
-                              });
-                            }
-                            showBottomBar();
-                          });
-                        },
-                        child: () {
-                          if (widget.icon != null) {
-                            return widget.icon!(isOnTop == true ? 0 : widget.iconWidth / 2,
-                                isOnTop == true ? 0 : widget.iconHeight / 2);
-                          } else {
-                            return Center(
-                              child: IconButton(
-                                padding: EdgeInsets.zero,
-                                onPressed: null,
-                                icon: Icon(
-                                  Icons.arrow_upward_rounded,
-                                  color: Colors.white,
-                                  size: isOnTop == true ? 0 : widget.iconWidth / 2,
+                opacity: _isOnTop == true ? 0 : 1,
+                child: Transform.translate(
+                  offset: widget.iconOffset,
+                  child: AnimatedContainer(
+                    duration: widget.duration,
+                    curve: widget.curve,
+                    width: _isOnTop == true ? 0 : widget.iconWidth,
+                    height: _isOnTop == true ? 0 : widget.iconHeight,
+                    decoration:
+                        widget.iconDecoration ??
+                        BoxDecoration(color: widget.barColor, shape: BoxShape.circle),
+                    padding: EdgeInsets.zero,
+                    margin: EdgeInsets.zero,
+                    child: ClipOval(
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: () {
+                            _scrollBottomBarController
+                                .animateTo(
+                                  (!widget.scrollOpposite)
+                                      ? _scrollBottomBarController.position.minScrollExtent
+                                      : _scrollBottomBarController.position.maxScrollExtent,
+                                  duration: widget.duration,
+                                  curve: widget.curve,
+                                )
+                                .then((value) {
+                                  if (mounted) {
+                                    setState(() {
+                                      _isOnTop = true;
+                                      _isScrollingDown = false;
+                                    });
+                                  }
+                                  showBottomBar();
+                                });
+                          },
+                          child: () {
+                            final iconBuilder = widget.icon;
+                            if (iconBuilder != null) {
+                              return iconBuilder(
+                                _isOnTop == true ? 0 : widget.iconWidth / 2,
+                                _isOnTop == true ? 0 : widget.iconHeight / 2,
+                              );
+                            } else {
+                              return Center(
+                                child: IconButton(
+                                  padding: EdgeInsets.zero,
+                                  onPressed: null,
+                                  icon: Icon(
+                                    Icons.arrow_upward_rounded,
+                                    color: Colors.white,
+                                    size: _isOnTop == true ? 0 : widget.iconWidth / 2,
+                                  ),
                                 ),
-                              ),
-                            );
-                          }
-                        }(),
+                              );
+                            }
+                          }(),
+                        ),
                       ),
                     ),
                   ),
@@ -343,15 +434,13 @@ class _BottomBarState extends State<BottomBar> with SingleTickerProviderStateMix
               position: _offsetAnimation,
               child: Container(
                 width: widget.width,
-                decoration: widget.barDecoration ??
-                    BoxDecoration(
-                      color: widget.barColor,
-                      borderRadius: widget.borderRadius,
-                    ),
+                decoration:
+                    widget.barDecoration ??
+                    BoxDecoration(color: widget.barColor, borderRadius: widget.borderRadius),
                 child: Material(
                   color: widget.barColor,
-                  child: widget.child,
                   borderRadius: widget.borderRadius,
+                  child: widget.child,
                 ),
               ),
             ),
